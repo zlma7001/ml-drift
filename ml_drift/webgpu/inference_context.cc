@@ -61,6 +61,10 @@
 #include "ml_drift/webgpu/webgpu_api_util.h"
 #include "ml_drift/webgpu/webgpu_headers.h"
 
+#include <iomanip>
+#include <sstream>
+#include "absl/log/absl_log.h"
+
 namespace ml_drift {
 namespace webgpu {
 namespace {
@@ -382,6 +386,53 @@ InferenceContext::CreateCommandBuffers(
     const Environment& environment, int num_nodes_per_encoder,
     std::vector<CommandBufferInfo>* command_buffer_infos,
     bool submit_command_buffers) {
+  // Set true to log per-op GPU execution time. Each op runs individually so
+  // total wall-clock time is much longer than normal — debugging only.
+  static constexpr bool kLogOpTiming = true;
+  if (kLogOpTiming) {
+    static bool logged = false;  // print once per process
+    if (!logged) {
+      logged = true;
+      // Column widths: idx=4, name=55, src=16, dst=16, ms=8
+      auto fmt = [](int idx, const std::string& name,
+                    const std::string& src, const std::string& dst,
+                    double ms) {
+        std::ostringstream ss;
+        ss << std::right << std::setw(4) << idx << "  "
+           << std::left  << std::setw(55) << name << "  "
+           << std::left  << std::setw(16) << src << "  "
+           << std::left  << std::setw(16) << dst << "  "
+           << std::right << std::setw(7) << std::fixed << std::setprecision(3) << ms;
+        return ss.str();
+      };
+      ABSL_LOG(INFO) << "[OpTiming] "
+                     << fmt(-1, "op_name", "src(HxWxC)", "dst(HxWxC)", 0.0)
+                         .replace(0, 4, " idx");
+      ABSL_LOG(INFO) << "[OpTiming] " << std::string(4+2+55+2+16+2+16+2+7, '-');
+      for (int i = 0; i < nodes_.size(); ++i) {
+        auto& node = nodes_[i];
+        if (absl::c_any_of(node.optional_tag,
+                           [&](int t) { return !enabled_tags_.contains(t); })) {
+          continue;
+        }
+        auto shape_str = [](const SpatialTensor* t) -> std::string {
+          if (!t) return "-";
+          return std::to_string(t->Height()) + "x" +
+                 std::to_string(t->Width())  + "x" +
+                 std::to_string(t->Channels());
+        };
+        const std::string src_shape = node.inputs.empty()   ? "-"
+                                      : shape_str(GetTensor(node.inputs[0]));
+        const std::string dst_shape = node.outputs.empty()  ? "-"
+                                      : shape_str(GetTensor(node.outputs[0]));
+        const absl::Duration d = node.webgpu_operation.GetOperationTime(environment).value();
+        ABSL_LOG(INFO) << "[OpTiming] "
+                       << fmt(i, node.name, src_shape, dst_shape,
+                              absl::ToDoubleMilliseconds(d));
+      }
+      ABSL_LOG(INFO) << "[OpTiming] " << std::string(4+2+55+2+16+2+16+2+7, '-');
+    }
+  }
   ABSL_RETURN_IF_ERROR(UpdateMutableObjectsBindings(environment));
   std::vector<wgpu::CommandBuffer> command_buffers;
   // Process nodes in batches since executing all the nodes in the same command

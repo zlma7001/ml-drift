@@ -34,6 +34,13 @@
 
 namespace ml_drift {
 
+// Optional dispatch override used by performance tests. Production callers
+// omit it and use the automatic Intel tuning policy.
+struct ConvWaveMatrixTuning {
+  int waves_per_workgroup;
+  int dst_slices_per_thread;
+};
+
 class ConvWaveMatrix : public GPUOperation {
  public:
   struct KernelParams {
@@ -47,7 +54,13 @@ class ConvWaveMatrix : public GPUOperation {
     int wave_size;
     bool load_right_transposed = false;
     bool linearized_wg = false;  // hack for WebGPU
-
+    int src_slices = 0;  // total input channel slices (input_channels / 4)
+    int dst_slices = 0;  // total output channel slices (output_channels / 4)
+    // How many K-slices each Y-wave loads per K-step. Normally 1 (each wave
+    // loads one slice). When > 1, each wave loads multiple slices sequentially,
+    // allowing fewer Y-waves (smaller workgroup) while still filling the
+    // K-tile. For Intel: k_loads_per_wave = wm_k_slices / src_slices_per_wg.
+    int k_loads_per_wave = 1;
     int GetX4SlicesCount() const {
       if (linear_spatial) {
         return work_group_size.y;
@@ -143,7 +156,7 @@ class ConvWaveMatrix : public GPUOperation {
   friend ConvWaveMatrix CreateConvWaveMatrix(
       const OperationDef& definition, CalculationsPrecision precision,
       const BHWC& dst_shape, const Convolution2DAttributes& attr,
-      const GpuInfo& gpu_info);
+      const GpuInfo& gpu_info, const ConvWaveMatrixTuning* tuning);
   friend ConvWaveMatrix CreateConvWaveMatrixExternalWeights(
       const OperationDef& definition, CalculationsPrecision precision,
       const BHWC& dst_shape, const Convolution2DAttributes& attr,
@@ -158,7 +171,8 @@ class ConvWaveMatrix : public GPUOperation {
       const ConvRuntimeCheckDesc& runtime_check);
   friend ConvWaveMatrix CreateConvWaveMatrixInt8(
       const OperationDef& definition, const BHWC& dst_shape,
-      const Tensor<OHWI, DataType::kInt8>& weights, const GpuInfo& gpu_info);
+      const Tensor<OHWI, DataType::kInt8>& weights, const GpuInfo& gpu_info,
+      const ConvWaveMatrixTuning* tuning);
   friend ConvWaveMatrix CreateConvWaveMatrixInt8ExternalWeights(
       const GpuInfo& gpu_info, const OperationDef& definition,
       const OHWI& weights_shape, const BHWC& dst_shape);
@@ -187,11 +201,10 @@ bool IsGoodTaskSizeForAppleConvSimd(const BHWC& dst_shape,
                                     const GpuInfo& gpu_info);
 
 // Creates a convolution operation with wave matrix.
-ConvWaveMatrix CreateConvWaveMatrix(const OperationDef& definition,
-                                    CalculationsPrecision precision,
-                                    const BHWC& dst_shape,
-                                    const Convolution2DAttributes& attr,
-                                    const GpuInfo& gpu_info);
+ConvWaveMatrix CreateConvWaveMatrix(
+    const OperationDef& definition, CalculationsPrecision precision,
+    const BHWC& dst_shape, const Convolution2DAttributes& attr,
+    const GpuInfo& gpu_info, const ConvWaveMatrixTuning* tuning = nullptr);
 
 // Creates a convolution operation with wave matrix and external weights.
 ConvWaveMatrix CreateConvWaveMatrixExternalWeights(
@@ -212,7 +225,8 @@ ConvWaveMatrix CreateConvWaveMatrixExternalWeights(
 // Creates an INT8 convolution operation with wave matrix.
 ConvWaveMatrix CreateConvWaveMatrixInt8(
     const OperationDef& definition, const BHWC& dst_shape,
-    const Tensor<OHWI, DataType::kInt8>& weights, const GpuInfo& gpu_info);
+    const Tensor<OHWI, DataType::kInt8>& weights, const GpuInfo& gpu_info,
+    const ConvWaveMatrixTuning* tuning = nullptr);
 
 // Creates an INT8 convolution operation with wave matrix and external weights.
 ConvWaveMatrix CreateConvWaveMatrixInt8ExternalWeights(

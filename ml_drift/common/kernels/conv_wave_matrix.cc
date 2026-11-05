@@ -15,6 +15,7 @@
 #include "ml_drift/common/kernels/conv_wave_matrix.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -281,7 +282,9 @@ std::string GenerateWeightsConversionInit(
       SizeInBitsOf(conv_params.weights_desc.type) <= 8;
   const int wm_n_slices = kernel_params.wave_matrix_n / 4;
   const int wm_k_slices = kernel_params.wave_matrix_k / 4;
-  const int src_x4_slices = kernel_params.GetX4SlicesCount();
+  // Tensor slices staged per K-step (see k_loads_per_wave).
+  const int src_x4_slices =
+      kernel_params.GetX4SlicesCount() * kernel_params.k_loads_per_wave;
   const int dst_x4_slices = kernel_params.dst_slices_per_thread;
   const int wg_slices = kernel_params.GetX4SlicesCount();
   const int i4o4_blocks = src_x4_slices * dst_x4_slices;
@@ -346,7 +349,9 @@ std::string GenerateLoadWeightsToLocalCache(
     const ConvWaveMatrix::KernelParams& kernel_params) {
   const int wm_n_slices = kernel_params.wave_matrix_n / 4;
   const int wm_k = kernel_params.wave_matrix_k;
-  const int src_x4_slices = kernel_params.GetX4SlicesCount();
+  // Tensor slices staged per K-step (see k_loads_per_wave).
+  const int src_x4_slices =
+      kernel_params.GetX4SlicesCount() * kernel_params.k_loads_per_wave;
   const int dst_x4_slices = kernel_params.dst_slices_per_thread;
   const int i4o4_blocks = src_x4_slices * dst_x4_slices;
   std::string c;
@@ -378,7 +383,9 @@ std::string GenerateWaveMatrixLoadWeights(
   const int wm_k = kernel_params.wave_matrix_k;
   const int wm_n_slices = wm_n / 4;
   const int wm_k_slices = wm_k / 4;
-  const int src_x4_slices = kernel_params.GetX4SlicesCount();
+  // Tensor slices staged per K-step (see k_loads_per_wave).
+  const int src_x4_slices =
+      kernel_params.GetX4SlicesCount() * kernel_params.k_loads_per_wave;
   const int src_xK_slices =
       src_x4_slices * (conv_params.Is8Bit() ? 4 : 1) / wm_k_slices;
   const int dst_xN_slices = kernel_params.dst_slices_per_thread / wm_n_slices;
@@ -588,9 +595,10 @@ std::string GenerateConvolution(
       c += "  if (dst_s_wg_first_slice >= dst_end_slice) return;\n";
     }
   }
-  const int src_x4_slices = kernel_params.GetX4SlicesCount();
-  // in 8 bit conv used packed src kInt8C16. src_x4_slices actually is
-  // int32_t x 4 (int8_t x 16).
+  // Number of tensor slices staged per K-step. Packed INT8 tensor slices hold
+  // 16 channels, while ordinary tensor slices hold 4 channels.
+  const int src_x4_slices =
+      kernel_params.GetX4SlicesCount() * kernel_params.k_loads_per_wave;
   const int src_xK_slices =
       src_x4_slices * (conv_params.Is8Bit() ? 4 : 1) / wm_k_slices;
   const int dst_x4_slices = kernel_params.dst_slices_per_thread;
@@ -605,8 +613,7 @@ std::string GenerateConvolution(
   }
   const DataType src_cache_type = src_def.GetDataType();
   const DataType dst_cache_type = acc_type;
-  const int src_cache_size =
-      kernel_params.wave_size * 4 * kernel_params.GetX4SlicesCount();
+  const int src_cache_size = kernel_params.wave_size * 4 * src_x4_slices;
   const int dst_cache_size = kernel_params.wave_size *
                              kernel_params.wave_matrix_n *
                              kernel_params.GetX4SlicesCount();
@@ -766,26 +773,81 @@ std::string GenerateConvolution(
                                        "args.weights.GetPtr()",
                                        "weights_wgs_offset");
   }
-  std::string src_read_func =
-      src_def.IsLinear() ? "args.src_tensor.Read(src_address)"
-                         : "args.src_tensor.Read(src_x, src_y, s + slice_id)";
   const std::string check = GenerateCheck(definition, gpu_info, conv_params);
-  if (!check.empty()) {
-    src_read_func += " * ucl::Convert<" +
-                     ToUclDataType(src_def.GetDataType(), 1) + ">(" + check +
-                     ")";
-  }
-  c += "    Type src_val = " + src_read_func + ";\n";
-  if (conv_params.softmax_input_activation) {
-    c += "    src_val = exp(src_val - exp_val.y) * exp_val.x;\n";
-  }
-  if (supports_x4_reinterpret) {
-    c += "    " + std::string(src_cache_x4_name) + "[tid2] = src_val;\n";
+  // Each Y-wave loads k_loads_per_wave tensor slices sequentially.
+  if (kernel_params.k_loads_per_wave == 1) {
+    // Single load per wave: generate original code exactly to preserve
+    // the WGSL expression form that the shader compiler already optimises well.
+    std::string src_read_func =
+        src_def.IsLinear() ? "args.src_tensor.Read(src_address)"
+                           : "args.src_tensor.Read(src_x, src_y, s + slice_id)";
+    if (!check.empty()) {
+      src_read_func += " * ucl::Convert<" +
+                       ToUclDataType(src_def.GetDataType(), 1) + ">(" + check +
+                       ")";
+    }
+    c += "    Type src_val = " + src_read_func + ";\n";
+    if (conv_params.softmax_input_activation) {
+      c += "    src_val = exp(src_val - exp_val.y) * exp_val.x;\n";
+    }
+    if (supports_x4_reinterpret) {
+      c += "    " + std::string(src_cache_x4_name) + "[tid2] = src_val;\n";
+    } else {
+      c += "    " + std::string(src_cache_name) +
+           "[tid2 * 4 + 0] = src_val.x;\n";
+      c += "    " + std::string(src_cache_name) +
+           "[tid2 * 4 + 1] = src_val.y;\n";
+      c += "    " + std::string(src_cache_name) +
+           "[tid2 * 4 + 2] = src_val.z;\n";
+      c += "    " + std::string(src_cache_name) +
+           "[tid2 * 4 + 3] = src_val.w;\n";
+    }
   } else {
-    c += "    " + std::string(src_cache_name) + "[tid2 * 4 + 0] = src_val.x;\n";
-    c += "    " + std::string(src_cache_name) + "[tid2 * 4 + 1] = src_val.y;\n";
-    c += "    " + std::string(src_cache_name) + "[tid2 * 4 + 2] = src_val.z;\n";
-    c += "    " + std::string(src_cache_name) + "[tid2 * 4 + 3] = src_val.w;\n";
+    // Treat each sequential load as a virtual Y-wave when mapping it into the
+    // matrix cache. This matters for packed INT8: one tensor slice contains 16
+    // channels, so a K=32 matrix spans two slices and later loads start a new
+    // matrix rather than extending the current spatial row.
+    for (int load_i = 0; load_i < kernel_params.k_loads_per_wave; ++load_i) {
+      const int slice_off = load_i * kernel_params.GetX4SlicesCount();
+      std::string src_read_func =
+          src_def.IsLinear()
+              ? ("args.src_tensor.Read(src_address + " +
+                 std::to_string(slice_off) +
+                 " * args.src_tensor.SliceStride())")
+              : ("args.src_tensor.Read(src_x, src_y, s + slice_id + " +
+                 std::to_string(slice_off) + ")");
+      if (!check.empty()) {
+        src_read_func += " * ucl::Convert<" +
+                         ToUclDataType(src_def.GetDataType(), 1) + ">(" +
+                         check + ")";
+      }
+      const std::string vname = "src_val_" + std::to_string(load_i);
+      c += "    Type " + vname + " = " + src_read_func + ";\n";
+      if (conv_params.softmax_input_activation) {
+        c +=
+            "    " + vname + " = exp(" + vname + " - exp_val.y) * exp_val.x;\n";
+      }
+      const std::string virtual_slice =
+          "(slice_id + " + std::to_string(slice_off) + ")";
+      const std::string t = "((" + virtual_slice + " / " +
+                            wave_matrix_k_slices + ") * SPATIAL_THREADS * " +
+                            wave_matrix_k_slices + " + spatial_id * " +
+                            wave_matrix_k_slices + " + " + virtual_slice +
+                            " % " + wave_matrix_k_slices + ")";
+      if (supports_x4_reinterpret) {
+        c += "    " + std::string(src_cache_x4_name) + "[" + t +
+             "] = " + vname + ";\n";
+      } else {
+        c += "    " + std::string(src_cache_name) + "[(" + t +
+             ") * 4 + 0] = " + vname + ".x;\n";
+        c += "    " + std::string(src_cache_name) + "[(" + t +
+             ") * 4 + 1] = " + vname + ".y;\n";
+        c += "    " + std::string(src_cache_name) + "[(" + t +
+             ") * 4 + 2] = " + vname + ".z;\n";
+        c += "    " + std::string(src_cache_name) + "[(" + t +
+             ") * 4 + 3] = " + vname + ".w;\n";
+      }
+    }
   }
   if (!weights_conversion) {
     c += "    weights_wgs_offset += WM_N * WM_K * " +
@@ -887,9 +949,88 @@ int2 GetOptimalGroupSize(const ConvWaveMatrix::KernelParams& kernel_params,
   return base_work_groups[min_index];
 }
 
+struct IntelWaveTuning {
+  int dst_slices_per_thread;
+  int waves_per_workgroup;
+  // Number of workgroups needed to cover the output-channel dimension.
+  int task_size_s;
+  double workgroups_per_cu;
+  // Fraction of dispatched output slices that correspond to real channels.
+  double output_utilization;
+};
+
+// Intel F16 subgroup-matrix candidates. These wave counts keep K staging
+// integral: waves * k_loads_per_wave == WM_K / 4 == 4.
+constexpr int kIntelWaveSize = 32;
+constexpr int kIntelDstSlicesPerThreadCandidates[] = {4, 8, 12};
+constexpr int kIntelWavesPerWorkgroupCandidates[] = {1, 2, 4};
+
+// This is an occupancy-saturation heuristic, not a hardware limit. GpuInfo
+// does not expose resident workgroups per CU.
+constexpr double kIntelOccupancySaturationWorkgroupsPerCu = 8.0;
+
+double GetIntelWaveTuningScore(const IntelWaveTuning& candidate) {
+  const double utilization2 =
+      candidate.output_utilization * candidate.output_utilization;
+  const double waves = candidate.waves_per_workgroup;
+  return utilization2 * utilization2 *
+         std::min(candidate.workgroups_per_cu,
+                  kIntelOccupancySaturationWorkgroupsPerCu) *
+         waves * waves * candidate.dst_slices_per_thread;
+}
+
+IntelWaveTuning GetIntelWaveTuning(const BHWC& dst_shape, int dst_slices,
+                                   const GpuInfo& gpu_info,
+                                   const ConvWaveMatrixTuning* tuning) {
+  const int spatial_tiles =
+      DivideRoundUp(dst_shape.b * dst_shape.h * dst_shape.w, kIntelWaveSize);
+  const double cu_count = gpu_info.GetComputeUnitsCount();
+
+  // One workgroup covers one 32-element spatial tile and
+  // dst_slices_per_thread * waves output slices. Deriving all metrics here
+  // keeps automatic selection and profiling overrides consistent with the
+  // dispatch produced by GetGridSize().
+  const auto make_candidate = [&](int dpt, int waves) {
+    const int slices_per_workgroup = dpt * waves;
+    const int task_size_s = DivideRoundUp(dst_slices, slices_per_workgroup);
+    const int dispatched_slices = task_size_s * slices_per_workgroup;
+    return IntelWaveTuning{dpt, waves, task_size_s,
+                           spatial_tiles * task_size_s / cu_count,
+                           static_cast<double>(dst_slices) / dispatched_slices};
+  };
+
+  IntelWaveTuning best = {};
+  double best_score = -1.0;
+  // Ties keep the earlier candidate, i.e. the one with fewer waves.
+  for (const int waves : kIntelWavesPerWorkgroupCandidates) {
+    for (const int dpt : kIntelDstSlicesPerThreadCandidates) {
+      const IntelWaveTuning candidate = make_candidate(dpt, waves);
+      if (tuning != nullptr) {
+        // Explicit tuning is used by performance tests and takes precedence
+        // over automatic selection.
+        if (waves == tuning->waves_per_workgroup &&
+            dpt == tuning->dst_slices_per_thread) {
+          return candidate;
+        }
+        continue;
+      }
+      const double score = GetIntelWaveTuningScore(candidate);
+      if (score > best_score) {
+        best_score = score;
+        best = candidate;
+      }
+    }
+  }
+  ABSL_CHECK(tuning == nullptr) << "Unsupported ConvWaveMatrix tuning: waves="
+                                << tuning->waves_per_workgroup
+                                << " dpt=" << tuning->dst_slices_per_thread;
+  return best;
+}
+bool use_default = false;
 ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     const GpuInfo& gpu_info, const OHWI& weights_shape, const BHWC& dst_shape,
-    const ConvWaveMatrix::ConvParams& params) {
+    const ConvWaveMatrix::ConvParams& params,
+    const ConvWaveMatrixTuning* tuning = nullptr) {
   ConvWaveMatrix::KernelParams kernel_params;
   if (gpu_info.IsApple()) {
     kernel_params.wave_size = 32;
@@ -959,15 +1100,49 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     }
   }
   if (gpu_info.IsIntel()) {
-    src_slices_per_wg = 4;
-    kernel_params.dst_slices_per_thread = 8;
-    if (gpu_info.IsApiWebGpu() &&
-        params.precision == CalculationsPrecision::kF32F16) {
-      kernel_params.dst_slices_per_thread = 4;
-    }
     if (params.Is8Bit()) {
+      if (tuning != nullptr) {
+        const IntelWaveTuning selected_tuning =
+            GetIntelWaveTuning(dst_shape, dst_slices, gpu_info, tuning);
+        src_slices_per_wg = selected_tuning.waves_per_workgroup;
+        kernel_params.k_loads_per_wave = 4 / src_slices_per_wg;
+        kernel_params.dst_slices_per_thread =
+            selected_tuning.dst_slices_per_thread;
+      } else {
+        // The FP16 occupancy score does not model packed INT8 staging costs.
+        // Corrected B390 profiling still favors W4/D4 for nearly all shapes.
+        src_slices_per_wg = 4;
+        kernel_params.k_loads_per_wave = 1;
+        kernel_params.dst_slices_per_thread = 4;
+      }
       kernel_params.load_right_transposed = true;
-      kernel_params.dst_slices_per_thread = 4;
+    } else {
+      if (use_default) {
+        src_slices_per_wg = 4;
+        kernel_params.k_loads_per_wave = 1;
+        kernel_params.dst_slices_per_thread = 8;
+      } else if (tuning == nullptr &&
+          params.precision != CalculationsPrecision::kF16) {
+        // Dynamic tuning is calibrated for F16 only; other precisions keep
+        // the previous fixed dispatch.
+        src_slices_per_wg = 4;
+        kernel_params.k_loads_per_wave = 1;
+        kernel_params.dst_slices_per_thread =
+            gpu_info.IsApiWebGpu() &&
+                    params.precision == CalculationsPrecision::kF32F16
+                ? 4
+                : 8;
+      } else {
+        const IntelWaveTuning selected_tuning =
+            GetIntelWaveTuning(dst_shape, dst_slices, gpu_info, tuning);
+        src_slices_per_wg = selected_tuning.waves_per_workgroup;
+        kernel_params.k_loads_per_wave =
+            (kernel_params.wave_matrix_k / 4) / src_slices_per_wg;
+        kernel_params.dst_slices_per_thread =
+            selected_tuning.dst_slices_per_thread;
+        kernel_params.load_right_transposed = false;
+
+      }
     }
   }
   if (gpu_info.IsApple() && gpu_info.apple_info.IsFamilyApple9()) {
@@ -1010,7 +1185,13 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     } else {
       kernel_params.work_group_size = int3(
           optimal_2d_group_size.x, optimal_2d_group_size.y, src_slices_per_wg);
-      kernel_params.work_group_launch_order = int3(0, 1, 2);
+      // On Intel, launch dst slices before spatial so that work-groups reading
+      // the same source tile run together. With slices in z (the slowest
+      // dispatch dimension), the source is re-read once per dst slice group:
+      // up to ~5x slower on D3D12 and ~4x on Vulkan once it no longer fits in
+      // cache. The linear path already has slices in y.
+      kernel_params.work_group_launch_order =
+          gpu_info.IsIntel() ? int3(2, 0, 1) : int3(0, 1, 2);
       kernel_params.linear_spatial = false;
     }
   }
@@ -1037,6 +1218,8 @@ ConvWaveMatrix::KernelParams InitParamsForTaskSize(
     const int i4o4_blocks = src_x4_slices * dst_x4_slices;
     ABSL_CHECK(i4o4_blocks <= kernel_params.wave_size);
   }
+  kernel_params.src_slices = src_slices;
+  kernel_params.dst_slices = dst_slices;
   return kernel_params;
 }
 
@@ -1251,7 +1434,8 @@ ConvWaveMatrix CreateConvWaveMatrix(const OperationDef& definition,
                                     CalculationsPrecision precision,
                                     const BHWC& dst_shape,
                                     const Convolution2DAttributes& attr,
-                                    const GpuInfo& gpu_info) {
+                                    const GpuInfo& gpu_info,
+                                    const ConvWaveMatrixTuning* tuning) {
   const OHWI& weights_shape = attr.GetWeightsShape();
   ConvWaveMatrix::ConvParams params;
   params.weights_desc.layout = WeightsLayout::kUnknown;
@@ -1260,7 +1444,7 @@ ConvWaveMatrix CreateConvWaveMatrix(const OperationDef& definition,
   params.precision = precision;
   params.weights_data_type = DeduceDataTypeFromPrecision(precision);
   auto kernel_params =
-      InitParamsForTaskSize(gpu_info, weights_shape, dst_shape, params);
+      InitParamsForTaskSize(gpu_info, weights_shape, dst_shape, params, tuning);
   ConvWaveMatrix desc(definition, gpu_info, params, kernel_params);
   desc.AddConvParams(attr);
   const int dst_slices_xN =
@@ -1384,7 +1568,8 @@ ConvWaveMatrix CreateConvWaveMatrixExternalWeights(
 
 ConvWaveMatrix CreateConvWaveMatrixInt8(
     const OperationDef& definition, const BHWC& dst_shape,
-    const Tensor<OHWI, DataType::kInt8>& weights, const GpuInfo& gpu_info) {
+    const Tensor<OHWI, DataType::kInt8>& weights, const GpuInfo& gpu_info,
+    const ConvWaveMatrixTuning* tuning) {
   ConvWaveMatrix::ConvParams params;
   params.weights_desc.layout = WeightsLayout::kUnknown;
   params.different_weights_for_height = false;
@@ -1393,7 +1578,7 @@ ConvWaveMatrix CreateConvWaveMatrixInt8(
   params.has_bias = false;
   params.weights_data_type = DataType::kInt8;
   auto kernel_params =
-      InitParamsForTaskSize(gpu_info, weights.shape, dst_shape, params);
+      InitParamsForTaskSize(gpu_info, weights.shape, dst_shape, params, tuning);
   ConvWaveMatrix desc(definition, gpu_info, params, kernel_params);
   const int dst_slices_xN =
       DivideRoundUp(weights.shape.o, kernel_params.wave_matrix_n);
